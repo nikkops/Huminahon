@@ -36,7 +36,7 @@ After a typhoon or flood event, how many days until root-zone soil moisture retu
 
 - **Region:** `us-west-2`, where NASA Earthdata Cloud data is hosted.
 - **Storage:** one S3 bucket with these prefixes: `raw/smap/`, `raw/imerg/`, `raw/ibtracs/`, `reference/`, `processed/`, `athena-results/`, `models/`, `artifacts/layers/`. The dashboard goes in its own small bucket.
-- **Ingestion:** one job per storm event (a Lambda function), so failures stay isolated, jobs can run in parallel and a single event can be retried. The function gets its libraries (numpy, h5py, earthaccess) from a Lambda layer.
+- **Ingestion:** one job per day (a Lambda function, input `{"date": "YYYY-MM-DD"}`), so failures stay isolated, jobs can run in parallel and a single day can be retried. A driver turns each storm event into its list of days. The function gets its libraries (numpy, h5py, earthaccess) from a Lambda layer.
 - **Secrets and permissions:** the Earthdata username and password are kept in Parameter Store (username as String, password as SecureString). Code uses an IAM role (`huminahon-ingest-lambda-role`) with least-privilege permissions, not access keys.
 - **Later:** Parquet files queried with Glue and Athena, modelling, a static dashboard served through CloudFront, and infrastructure as code.
 
@@ -48,7 +48,9 @@ After a typhoon or flood event, how many days until root-zone soil moisture retu
 - **SMAP day filter:** keep a granule only if its start time falls on the target date. Searching by date range also returns the previous day's last window.
 - **Land mask:** SMAP water cells hold the fill value -9999, so land cells are the ones that are not -9999. The mask is built once, because the grid is the same in every file.
 - **Output granularity:** one file per day in `raw/`, to avoid thousands of tiny files that slow Athena down. A consolidated layer in `processed/` is planned.
-- **Output file format:** not final. The ingestion Lambda has no pandas or pyarrow (they pushed the package past Lambda's 250 MB limit), so the leading plan is a plain NumPy file (`.npz`) per day in `raw/`, with a separate later step converting to Parquet (one row per cell per timestamp) in `processed/`, because Athena and Glue read Parquet natively.
+- **Output file format:** a plain NumPy file (`.npz`) per day per dataset in `raw/`, keyed by date: `raw/smap/date=YYYY-MM-DD/smap_YYYYMMDD.npz` and `raw/imerg/date=YYYY-MM-DD/imerg_YYYYMMDD.npz`. Keying by date, not by event, means days shared by overlapping storm windows are stored once. The ingestion Lambda has no pandas or pyarrow (they pushed the package past Lambda's 250 MB limit), so a separate later step converts to Parquet (one row per cell per timestamp) in `processed/`, because Athena and Glue read Parquet natively.
+- **Skip if exists:** before fetching a day, the function checks for the exact output key with `head_object`. An S3 upload only appears once complete, so a crashed run never leaves a half-written file, and reruns are safe.
+- **Unit of work:** one day per Lambda run. A whole 21-day event would take about 17 minutes, over Lambda's 15-minute limit.
 
 ## Updates
 
@@ -114,26 +116,46 @@ Stored the Earthdata login in Parameter Store, created the Lambda role and funct
 - A layer over 50 MB cannot go through the console's direct upload, so it goes via S3 first.
 - Lambda roles give temporary credentials, so no access keys are stored anywhere.
 
+### Checkpoint 5
+
+Wrote the one-day ingestion function and checked its output against the pilot numbers.
+
+**Results**
+
+- **Direct S3 access works from Lambda.** The function logs in with the Parameter Store values, searches, and opens NASA's files straight from the NSIDC S3 bucket. Search took about 0.5 seconds, getting the S3 filesystem about 0.6 seconds, and opening one SMAP granule about 1.7 seconds. The CloudShell in-region flag reading `False` turned out not to matter.
+- **The function:** input is `{"date": "YYYY-MM-DD"}`. For that day it writes one SMAP file (4 variables, shape 8 windows x 67 x 34, fill value -9999 kept as delivered) and one IMERG file (precipitation 32 x 49 in mm/day, plus lon and lat), then skips any file that already exists.
+- **Checked against the pilot for 2020-11-12:** 8 SMAP windows with 1,354 valid land cells each, IMERG mean 37.47 and max 246.6 mm/day. These match the CloudShell pilot, so the window slices and the (time, lon, lat) axis order are right. A second run skipped SMAP, as designed.
+- **Timing:** about 50 seconds for one SMAP day (8 files, roughly 6 seconds each, much slower than the 1 second pilot read) and 2.3 seconds for IMERG. Peak memory was 363 MB of the 1,024 MB set. At this rate a 21-day event would take about 17 minutes, which is why the unit of work is now one day.
+
+**Lessons**
+
+- Lambda has no environment variables set for the login, so the function reads the two parameters itself and sets `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` before calling `earthaccess.login(strategy="environment")`. Setting `HOME` to `/tmp` first avoids write errors, since only `/tmp` is writable.
+- IMERG's data file has a different extension from SMAP's `.h5`, so the first version failed with an empty link list. The link filter now accepts several extensions and reports the links it saw if none match.
+- The timeout needs raising from the 3-second default (set to 120 seconds).
+- CloudShell's Python is separate from the layer, so `numpy` had to be installed there with `pip install numpy` to inspect the files.
+- The SMAP times saved in the files (01:30, 04:30, ..., 22:30) look like the midpoints of each 3-hour window, not the starts. Worth confirming before building time features.
+
 ## Open questions for the next session
 
-**Ingestion function design**
-- What does the function receive as input, and what in it says which event and which days to fetch?
-- What is the S3 key layout for one day's output, and which S3 call lets the function check "already done" so it can skip (making reruns safe)?
-- What is written when a day fails or has no data, so a later run can tell the difference between "not done" and "nothing there"?
+**Driver and fan-out**
+- How does the driver turn each of the 78 events into its list of dates (the 21-day window: about 7 days before, 14 after), and how does it drop days that already exist?
+- How are many days run in parallel, and how are failures tracked (SQS with a dead-letter queue, or Step Functions)? How many at once before NASA's servers or the account limits push back?
+- What is written when a day has no data, so a later run can tell "nothing there" from "not done yet"?
 
-**Reading the data**
-- Does direct S3 access work from inside Lambda? (The in-region check said `False` in CloudShell and was never tested. Try `earthaccess.get_s3_filesystem`.)
-- How long does one event take inside Lambda, compared with the 5.5 minute estimate? Does the timeout (15 minutes at most) and memory need to change from the current settings?
+**Reading speed**
+- A SMAP day takes about 50 seconds, mostly reading four full-grid variables from each of 8 files. Can reads run in parallel inside the function, or is it fast enough once days are fanned out?
 
 **Data and modelling**
 - Is the `sm_rootzone_pctl` climatology seasonal, or can it not replace a self-built baseline?
 - How are SMAP (9 km) and IMERG (0.1 degree) put on a common grid, and how is the land mask applied to IMERG?
 - How are events inside the SMAP outage windows (2019 and 2022) flagged?
+- Are the SMAP times in the files the window midpoints?
+- Storm tracks: fetch IBTrACS once into `raw/ibtracs/` as a separate step.
 
 **AWS housekeeping**
 - Was the `iam:PassRole` policy for the builder group actually saved? (The function was created fine, so it may already work.)
-- How are all 78 events run, and how are failures tracked (SQS with a dead-letter queue, or Step Functions)?
-- Should the layer build commands go into the repo so the layer can be rebuilt?
+- Should the layer build commands and the function code go into the repo so everything can be rebuilt?
+- Check the budget after the first larger run.
 
 ## Known limitations
 
@@ -151,8 +173,9 @@ Stored the Earthdata login in Parameter Store, created the Lambda role and funct
 - [x] AWS account, MFA, budget, IAM user, S3 bucket
 - [x] Pilot search for one day (IMERG and SMAP)
 - [x] Find Luzon grid cells and time one granule read (SMAP and IMERG)
-- [ ] Decide the output file format and write the first cut-out to S3
-- [ ] Test direct S3 access (the in-region flag reported `False` in CloudShell)
+- [x] Decide the output file format and write the first cut-out to S3 (one day, checked against the pilot)
+- [x] Test direct S3 access (works from Lambda)
+- [ ] Day-by-day driver: turn each event into its dates, run one invocation per missing day, track failures
 - [x] Store the Earthdata login in Parameter Store
 - [x] Create the Lambda role and function, with a working dependency layer
 - [ ] Download all events (about 78 storms)
