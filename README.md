@@ -51,6 +51,8 @@ After a typhoon or flood event, how many days until root-zone soil moisture retu
 - **Output file format:** a plain NumPy file (`.npz`) per day per dataset in `raw/`, keyed by date: `raw/smap/date=YYYY-MM-DD/smap_YYYYMMDD.npz` and `raw/imerg/date=YYYY-MM-DD/imerg_YYYYMMDD.npz`. Keying by date, not by event, means days shared by overlapping storm windows are stored once. The ingestion Lambda has no pandas or pyarrow (they pushed the package past Lambda's 250 MB limit), so a separate later step converts to Parquet (one row per cell per timestamp) in `processed/`, because Athena and Glue read Parquet natively.
 - **Skip if exists:** before fetching a day, the function checks for the exact output key with `head_object`. An S3 upload only appears once complete, so a crashed run never leaves a half-written file, and reruns are safe.
 - **Unit of work:** one day per Lambda run. A whole 21-day event would take about 17 minutes, over Lambda's 15-minute limit.
+- **Event list:** storms with peak wind of at least 34 kt (78 events). Anchor date is `first_in_zone`, because that is when rain starts reaching the soil.
+- **Event window:** from `first_in_zone` minus 7 days (the pre-storm baseline) to `last_in_zone` plus 14 days (recovery). Windows are 22 to 28 days long. A fixed window from the first day would cut recovery short for storms that stay in the zone for several days.
 
 ## Updates
 
@@ -135,25 +137,64 @@ Wrote the one-day ingestion function and checked its output against the pilot nu
 - CloudShell's Python is separate from the layer, so `numpy` had to be installed there with `pip install numpy` to inspect the files.
 - The SMAP times saved in the files (01:30, 04:30, ..., 22:30) look like the midpoints of each 3-hour window, not the starts. Worth confirming before building time features.
 
+### Checkpoint 6
+
+Built the event list with its windows, saved it to `reference/`, and tested the function on three more days.
+
+**Event list**
+
+- The source file from the earlier laptop work (`events_luzon.csv`) holds 112 storms that entered the Luzon zone, with columns `SID`, `name`, `first_in_zone`, `last_in_zone` and `peak_wind_kt`. Keeping only peak wind of at least 34 kt gives exactly 78 events, matching the earlier count.
+- Eight storms have a blank wind value (BARIJAT 2018, SOULIK 2024, TAPAH 2025 and five unnamed ones). The filter drops them. A blank means unknown, not necessarily weak, so they may need a second look.
+- The file has no date for peak wind, so the anchor cannot be the peak-wind day without going back to IBTrACS.
+
+**Decisions**
+
+- **Anchor date:** `first_in_zone`, because that is when the rain starts reaching the soil. By `last_in_zone` the downpour may already have happened.
+- **Window:** `first_in_zone` minus 7 days to `last_in_zone` plus 14 days (option 2). The alternative, a fixed 7 days before and 14 days after the first day, would give long storms (SAOLA 2023 stayed six days) only about 8 days of recovery. Storms stay in the zone 1.6 days on average (maximum 6, and 14 of 78 stay 3 days or more).
+- **Cost of the choice:** about 1,309 unique days against 1,235 for fixed windows, so 74 more days (about 6%). At about 53 seconds per SMAP day, the full run is roughly 19 hours of Lambda time (about 70,000 GB-seconds at 1,024 MB). This is an estimate, to be checked against the budget after the first larger run.
+- **Censoring:** if the next storm arrives before the soil has recovered, the true recovery time is not seen, only that it is longer than the days observed. These events stay in the data with an event flag of 0 and are handled by the survival model, not dropped. Longer windows overlap the next storm more often, so more events end up censored, which is real information and not a flaw.
+
+**What was saved**
+
+- `reference/event_windows.csv` (6,066 bytes): `event_id`, `name`, `first_in_zone`, `last_in_zone`, `peak_wind_kt`, `window_start`, `window_end`, `n_days` and `overlaps_smap_outage`. Windows are 22 to 28 days long.
+- Three events overlap the SMAP model-only outage windows and are flagged: DANAS 2019, MA-ON 2022 and NORU 2022.
+- MAYSAK 2015 starts its window on 2015-03-28, before SMAP begins in April 2015, so the earliest days will have no data. The function needs a clear way to record that.
+
+**Small batch test**
+
+- Ran the function for 2020-11-10, 2020-11-11 and 2020-11-13, joining the earlier 2020-11-12. All four days wrote 8 SMAP windows and an IMERG array of shape 32 x 49.
+- SMAP took 53.6 to 59.6 seconds a day and IMERG 1.8 to 2.4 seconds, well inside the 120-second timeout.
+- Rerunning 2020-11-12 printed "skipped (already exists)" for both datasets, as designed.
+- Sizes in S3: SMAP about 96 to 103 KB a day and IMERG about 4 to 6 KB a day, so the full run needs roughly 130 MB for SMAP.
+- Two leftover test files sit in `raw/` outside the `date=` pattern (one SMAP, one IMERG, both for 2020-11-08, in `.nc4` format). They are harmless now but must be dealt with before the Parquet and Athena step.
+
+**Lesson**
+
+- With `aws s3 ls`, add `--recursive` to see files inside the prefixes. Without it only the first level is shown.
+
+**Next:** build the driver that turns each event window into dates, skips days that already exist and runs one invocation per missing day, while tracking failures.
+
 ## Open questions for the next session
 
 **Driver and fan-out**
-- How does the driver turn each of the 78 events into its list of dates (the 21-day window: about 7 days before, 14 after), and how does it drop days that already exist?
+- How does the driver turn each of the 78 event windows into its list of dates, and how does it drop days that already exist?
 - How are many days run in parallel, and how are failures tracked (SQS with a dead-letter queue, or Step Functions)? How many at once before NASA's servers or the account limits push back?
-- What is written when a day has no data, so a later run can tell "nothing there" from "not done yet"?
+- What is written when a day has no data (for example before April 2015), so a later run can tell "nothing there" from "not done yet"?
 
 **Reading speed**
-- A SMAP day takes about 50 seconds, mostly reading four full-grid variables from each of 8 files. Can reads run in parallel inside the function, or is it fast enough once days are fanned out?
+- A SMAP day takes about 50 to 60 seconds, mostly reading four full-grid variables from each of 8 files. Can reads run in parallel inside the function, or is it fast enough once days are fanned out?
 
 **Data and modelling**
 - Is the `sm_rootzone_pctl` climatology seasonal, or can it not replace a self-built baseline?
 - How are SMAP (9 km) and IMERG (0.1 degree) put on a common grid, and how is the land mask applied to IMERG?
-- How are events inside the SMAP outage windows (2019 and 2022) flagged?
+- Events inside the SMAP outage windows (2019 and 2022) are flagged in the event list. Should they be dropped, kept or analysed separately?
+- What should be done with the 8 storms that have no wind value?
 - Are the SMAP times in the files the window midpoints?
 - Storm tracks: fetch IBTrACS once into `raw/ibtracs/` as a separate step.
 
 **AWS housekeeping**
 - Was the `iam:PassRole` policy for the builder group actually saved? (The function was created fine, so it may already work.)
+- What happens to the two leftover `.nc4` test files in `raw/`?
 - Should the layer build commands and the function code go into the repo so everything can be rebuilt?
 - Check the budget after the first larger run.
 
@@ -165,7 +206,7 @@ Wrote the one-day ingestion function and checked its output against the pilot nu
 - IMERG is less accurate over complex terrain and coasts.
 - IMERG includes ocean cells, so a land mask is needed so both datasets cover the same places.
 - IBTrACS only tracks cyclones, so non-storm rain events (monsoon, shear lines) are not included.
-- Only one storm has been checked so far, and box averages hide cell-level variation.
+- Only a few days around one storm have been checked so far, and box averages hide cell-level variation.
 - The AWS Free plan ends in May 2027, so the project is meant to be rebuilt from code and notes.
 
 ## Roadmap
@@ -175,10 +216,12 @@ Wrote the one-day ingestion function and checked its output against the pilot nu
 - [x] Find Luzon grid cells and time one granule read (SMAP and IMERG)
 - [x] Decide the output file format and write the first cut-out to S3 (one day, checked against the pilot)
 - [x] Test direct S3 access (works from Lambda)
-- [ ] Day-by-day driver: turn each event into its dates, run one invocation per missing day, track failures
 - [x] Store the Earthdata login in Parameter Store
 - [x] Create the Lambda role and function, with a working dependency layer
-- [ ] Download all events (about 78 storms)
+- [x] Event list with windows saved to `reference/`
+- [x] Small manual batch of consecutive days (2020-11-10 to 2020-11-13)
+- [ ] Day-by-day driver: turn each event into its dates, run one invocation per missing day, track failures
+- [ ] Download all events (about 78 storms, about 1,309 unique days)
 - [ ] Convert to Parquet, query with Athena
 - [ ] Seasonal baselines and recovery-time target
 - [ ] Modelling and SHAP
