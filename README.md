@@ -4,7 +4,7 @@
 
 A data pipeline and machine learning project built on NASA Earth observation data. It measures how many days soil moisture takes to return to its normal level after typhoons and heavy-rain floods, then predicts which areas stay waterlogged longest.
 
-**Status:** in progress. Themed on the NASA Space Apps 2026 challenge "Be an Earth System Trend Detective". Ingestion is complete (Checkpoint 7), the data is converted to Parquet and queryable in Athena (Checkpoint 8), and the recovery-time target has been defined and checked by hand on Typhoon Vamco (Checkpoint 9). Next: run the recovery script on all 78 events.
+**Status:** in progress. Themed on the NASA Space Apps 2026 challenge "Be an Earth System Trend Detective". Ingestion is complete (Checkpoint 7), the data is converted to Parquet and queryable in Athena (Checkpoint 8), the recovery-time target was defined and checked by hand on Typhoon Vamco (Checkpoint 9), and it is now computed for all 78 events with a flag for clustered storms (Checkpoint 10). Next: the per-cell version and the feature table, then modelling.
 
 ## Research question
 
@@ -35,7 +35,7 @@ After a typhoon or flood event, how many days until root-zone soil moisture retu
 ## AWS design
 
 - **Region:** `us-west-2`, where NASA Earthdata Cloud data is hosted.
-- **Storage:** one S3 bucket with these prefixes: `raw/smap/`, `raw/imerg/`, `raw/ibtracs/`, `reference/`, `processed/`, `athena-results/`, `models/`, `artifacts/layers/`. The dashboard goes in its own small bucket.
+- **Storage:** one S3 bucket with these prefixes: `raw/smap/`, `raw/imerg/`, `raw/ibtracs/`, `reference/`, `processed/`, `athena-results/`, `models/`, `artifacts/layers/`, `artifacts/scripts/` (backed-up scripts), `processed/targets/` (recovery tables). The dashboard goes in its own small bucket.
 - **Ingestion:** one job per day (a Lambda function), so failures stay isolated, jobs can run in parallel and a single day can be retried. The days are queued in SQS (`huminahon-ingest-queue`, with a dead-letter queue `huminahon-ingest-dlq`) and Lambda reads them with a concurrency limit of 5. The function gets its libraries (numpy, h5py, earthaccess) from a Lambda layer.
 - **Conversion:** a second Lambda (`huminahon-convert`) turns one month of daily `.npz` files into one Parquet file, using AWS's managed "AWS SDK for pandas" layer (pandas and pyarrow), which the ingestion function cannot carry.
 - **Query:** Athena over the Parquet files in `processed/`, through external tables in a Glue Data Catalog database (`huminahon`). No Glue crawler, to avoid cost.
@@ -59,7 +59,8 @@ After a typhoon or flood event, how many days until root-zone soil moisture retu
 - **Event window:** from `first_in_zone` minus 7 days (the pre-storm baseline) to `last_in_zone` plus 14 days (recovery). Windows are 22 to 28 days long. A fixed window from the first day would cut recovery short for storms that stay in the zone for several days.
 - **Rainfall coverage (version 1):** use IMERG V07 Final only, which ends on 2025-09-30. Events that fall after that date are flagged and kept out of the rainfall-based analysis for now. IMERG Late Run is not mixed in, to keep one consistent product. IMERG V08 is tracked for a later upgrade.
 - **Parquet layout:** one file per dataset per month, at `processed/{dataset}/region=luzon/year=YYYY/month=MM/{dataset}_{YYYY-MM}.parquet` (snappy). `region`, `year` and `month` live only in the folder path, not inside the file, and Athena reads them as partition columns. SMAP has one row per land cell per 3-hour window (water cells are dropped, -9999 becomes NaN). IMERG has one row per cell per day (negative values become NaN). SMAP times are stored as text, not timestamps.
-- **Recovery-time target (option A):** the baseline for an event is the average soil moisture over the 7 days before `first_in_zone` (from `window_start` to the day before `first_in_zone`). The peak is the wettest day from `first_in_zone` to `window_end`. The soil counts as recovered on the first day that starts **N days in a row** at or below the baseline. N defaults to 3 and is a setting, so N = 2 can be compared. If no such run appears before `window_end`, the event is censored and keeps the days observed. It is computed separately for the surface layer (`sm_surface`) and the root-zone layer (`sm_rootzone`). Option B (return to the normal level for the time of year) is kept for later, see Checkpoint 9.
+- **Recovery-time target (final, Checkpoint 10):** the baseline is the average soil moisture over the 7 days before `first_in_zone` (`window_start` to the day before `first_in_zone`, at least 4 days of data). The peak is the wettest day from `first_in_zone` to `last_in_zone` plus **P = 4** days. Recovery is the first day that starts **N = 3** days in a row at or below `baseline + (1 - F) x (peak - baseline)` with **F = 0.9** (the soil has lost 90% of its rise). Recovery time is the days from the peak to that day. If no such run appears before `window_end`, the row is `censored` and keeps the days observed. It is computed separately for the surface (`sm_surface`) and root-zone (`sm_rootzone`) layers. N, F and P are command-line settings of `recovery.py`. Option B (return to the normal level for the time of year) is kept for later, see Checkpoint 9.
+- **Clustered storms are flagged, not dropped:** `gap_days` is the number of days between the previous storm's `last_in_zone` and this storm's `first_in_zone` (storms ordered by `first_in_zone`), and `clustered` is True when `gap_days` is 7 or less (the length of the baseline window). 23 of the 78 events are clustered. Their baseline can already be wet from the previous storm, so their recovery times are not directly comparable with isolated storms. Both columns stay in the table, and `clustered` is used as a model input or to split the analysis.
 
 ## Updates
 
@@ -300,7 +301,7 @@ First real Athena queries on Typhoon Vamco (November 2020), a look at how soil m
 
 - An Athena query returns one row per date with the mean `sm_surface` and `sm_rootzone` over land cells, plus `n_rows`, for all days. Result: **1,263 dates**, matching the SMAP day count. `n_rows` was 10,832 on every row seen (8 windows x 1,354 land cells), so those days have no missing snapshots.
 - The result was copied from Athena's saved CSV in `athena-results/Unsaved/2026/12/08/` into CloudShell as `daily_soil.csv` (values come quoted). Athena also saves a `.csv.metadata` file next to each result, so listings are filtered with `grep '\.csv$'`.
-- The recovery script `recovery.py` (pandas, one command-line argument for N) was written: for every event and both layers it computes the baseline (needs at least 4 pre-storm days), the peak (wettest day from `first_in_zone` to `window_end`), and the recovery day with a rolling count of N dry days, marking each case as recovered, censored, `no_baseline`, `no_data` or `no_rise`. It writes `recovery_N{N}.csv`. **It has not been run yet.**
+- The recovery script `recovery.py` (pandas, one command-line argument for N) was written: for every event and both layers it computes the baseline (needs at least 4 pre-storm days), the peak (wettest day from `first_in_zone` to `window_end`), and the recovery day with a rolling count of N dry days, marking each case as recovered, censored, `no_baseline`, `no_data` or `no_rise`. It writes `recovery_N{N}.csv`. It was run on all events in Checkpoint 10.
 
 **Lessons**
 
@@ -309,14 +310,81 @@ First real Athena queries on Typhoon Vamco (November 2020), a look at how soil m
 - A window that crosses a month needs `month IN ('10','11')` (or a wider partition filter), not `month = '11'`.
 - A box average hides cell-level variation, so these are first looks, not results.
 
-**Next:** run `python3 recovery.py 3` (then `2`) and check that VAMCO shows 4 days (surface) and 6 days (root zone). Then read the status counts across all 78 events (recovered, censored, `no_baseline`, `no_data`, `no_rise`).
+**Next (done in Checkpoint 10):** run the script for all 78 events, check VAMCO against the hand result, and read the status counts.
+
+### Checkpoint 10
+
+Ran the recovery script on all 78 events, tuned its settings, found that clustered storms behave differently, and froze the target definition.
+
+**First run (N = 3, F = 1.0, peak searched over the whole window)**
+
+- 156 rows (78 events x 2 layers): **87 censored, 60 recovered, 5 `no_rise`, 4 `no_baseline`**. VAMCO matched the hand result (surface 4 days, root zone 6 days).
+- `no_baseline` is probably two events (one is MAYSAK 2015) whose windows start before SMAP's start.
+- Among the recovered rows the longest recovery is 12 days (root) and 13 days (surface), and the typical one is 5 to 6 days. These numbers are capped by the window (14 days after `last_in_zone`), so **the average of the recovered rows alone is biased low**. Censored rows must be kept, which is what survival analysis does.
+- Root zone is censored more often than the surface (48 vs 39 of 78), as expected from its slower fall.
+
+**Tuning the rule**
+
+| Setting | censored | recovered | no_rise |
+|---|---|---|---|
+| N = 3, F = 1.0 (start) | 87 | 60 | 5 |
+| N = 2 | 77 | 70 | 5 |
+| N = 3, F = 0.9 | 80 | 67 | 5 |
+
+- N = 2 and F = 0.9 each help a little, so the rule itself is not the main cause of censoring. N = 3 stays as the main setting, with N = 2 as a sensitivity check.
+- `F = 0.9` means the soil only has to lose 90% of its storm rise. Near the threshold, rounding decides the date: for VAMCO surface, Nov 15 was 0.4084 against a threshold of 0.40834, so recovery is Nov 16.
+- **Peak cap.** Among the censored rows, 37 of 80 were watched fewer than 7 days after their peak, and some were watched 0 days. The wettest day anywhere in the window was often a monsoon wet-up or a later storm. The peak is now searched only from `first_in_zone` to `last_in_zone` plus P days.
+
+| P | censored | recovered | no_rise |
+|---|---|---|---|
+| none | 80 | 67 | 5 |
+| 0 | 65 | 71 | 16 |
+| 1 | 66 | 73 | 13 |
+| 2 | 67 | 73 | 12 |
+
+- The cap removes late peaks (censored down by 13) but moves some rows to `no_rise`: of the 13 fewer censored rows, 6 became recovered and 7 became `no_rise`.
+- **Root zone needs a longer peak window.** Root `no_rise` was 9, 6 and 5 for P = 2, 4 and 7, while surface was 3, 2 and 2. The rows leaving `no_rise` became censored, not recovered (root censored 37, 40, 42). **P = 4 was chosen**: P = 7 gains one row and costs one more censored.
+
+**No-rise events and clustered storms**
+
+- At P = 2 the `no_rise` rows came from 9 events. Six were root-only (MERANTI, MITAG, KALMAEGI 2019, YINXING, MATMO, MEKKHALA), which fits the slow root zone. Three failed on both layers: ATSANI, KONG-REY and NOKAEN. NOKAEN (51 kt, January 2026) is probably a weak dry-season storm, not confirmed.
+- ATSANI arrived 3 days after GONI and KONG-REY 5 days after TRAMI, so their 7-day baselines were already wet.
+- Gap to the previous storm, over all events: **median 22 days, and 23 of 78 events (29%) have a gap of 7 days or less.** These include VAMCO (6 days after ATSANI), GONI, and the November 2024 run KONG-REY, YINXING, TORAJI, USAGI and MAN-YI. Windows are 22 to 28 days long, so many windows overlap the next storm.
+- **Decision: flag, do not drop.** Dropping 23 events would remove many of the severe wet-season storms the project is about, and a model trained only on isolated storms would be biased for clusters.
+
+**Final settings:** N = 3, F = 0.9, P = 4. Output columns: `event_id`, `name`, `layer`, `prev_storm`, `gap_days`, `clustered`, `baseline`, `peak_date`, `peak`, `days`, `status`.
+
+| | censored | recovered | no_rise | no_baseline |
+|---|---|---|---|---|
+| root, isolated (55 events) | 31 | 18 | 4 | 2 |
+| surf, isolated | 26 | 26 | 1 | 2 |
+| root, clustered (23 events) | 9 | 12 | 2 | 0 |
+| surf, clustered | 4 | 18 | 1 | 0 |
+
+- Totals: root 30 recovered, 40 censored, 6 `no_rise`, 2 `no_baseline`; surface 44, 30, 2, 2.
+- **Clustered events are censored less often**, the opposite of the first guess. The likely reason (a hypothesis, not tested) is that their baseline is already wet, so the bar is easy to reach. Their recovery days are therefore not comparable with isolated storms, and `clustered` or `gap_days` must go into the model.
+- There is no ground truth for recovery times, so the checks are plausibility (the VAMCO hand check) and stability when settings change, not accuracy.
+
+**Saved**
+
+- `processed/targets/recovery_N3_F0.9_P4.csv` (12,771 bytes), `processed/targets/daily_soil.csv` (49,004 bytes, the daily mean `sm_surface` and `sm_rootzone` per date from Athena), and `artifacts/scripts/recovery.py` (2,992 bytes). CloudShell had already lost a script once, so scripts are backed up to S3.
+
+**Lessons**
+
+- Never quote an average recovery time from the recovered rows alone, because the window cuts off the slow ones.
+- Pick the rule for dropping or flagging events from a property of all events (the gap), not from which ones failed.
+- `aws s3 ls` takes only one path per command.
+- Convert every date column before adding `Timedelta` days to it (`last_in_zone` was still text).
+- Changing one setting at a time and comparing counts, with a control run (`F = 1.0` reproducing the old numbers), showed where the censoring came from.
+
+**Next:** per-cell version (common grid, land mask for IMERG), the feature table, then the survival model.
 
 ## Open questions for the next session
 
 **Data and modelling**
-- Do the VAMCO rows from `recovery.py` match the hand result (4 and 6 days)? What are the status counts across all 78 events, and does N = 2 versus N = 3 change the recovery times?
-- Which storm caused the Nov 8, 2020 rainfall bump?
-- For overlapping storms, is "the wettest day from `first_in_zone` to `window_end`" a good enough peak, or does a later storm's peak need handling?
+- Is the root-zone model viable with only 30 recovered rows of 78 (40 censored)? If not, revisit option B (a longer window), which would nearly double ingestion.
+- How is the `clustered` flag used: as an input, as separate models, or as a sensitivity run on the 55 isolated events only?
+- Is NOKAEN (January 2026, 51 kt) a weak dry-season storm with little rain? Which storm caused the Nov 8, 2020 rainfall bump?
 - Is the `sm_rootzone_pctl` climatology seasonal, and is it in the granules we read? (Could provide option B.)
 - How are SMAP (9 km) and IMERG (0.1 degree) put on a common grid, and how is the land mask applied to IMERG?
 - Events inside the SMAP outage windows (2019 and 2022) are flagged in the event list. Should they be dropped, kept or analysed separately?
@@ -328,7 +396,7 @@ First real Athena queries on Typhoon Vamco (November 2020), a look at how soil m
 
 **AWS housekeeping**
 - Record the Athena "Data scanned" figure for the whole-table query (not noted yet), and check the budget now that ingestion and conversion are done.
-- Should the layer build commands, the function code (ingest and convert), the driver scripts and `recovery.py` go into a repo so everything can be rebuilt?
+- Should the layer build commands, the function code (ingest and convert), the driver scripts and `recovery.py` go into a repo so everything can be rebuilt? (`recovery.py` is backed up in S3 for now.)
 - Was the `iam:PassRole` policy for the builder group actually saved? (The functions were created fine, so it may already work.)
 
 ## Known limitations
@@ -340,9 +408,11 @@ First real Athena queries on Typhoon Vamco (November 2020), a look at how soil m
 - IMERG is less accurate over complex terrain and coasts.
 - IMERG includes ocean cells, so a land mask is needed so both datasets cover the same places.
 - IBTrACS only tracks cyclones, so non-storm rain events (monsoon, shear lines) are not included.
-- Only one storm (Vamco) has been checked by hand so far, and box averages hide cell-level variation.
+- Recovery times are computed from box averages, so a storm that only clips part of Luzon can look like it caused no rise.
+- 40 of 78 root-zone rows and 30 of 78 surface rows are censored. Recovery times from the recovered rows alone are biased low.
+- 23 of 78 events are clustered (previous storm 7 days or less before). Their baseline can already be wet, which makes their recovery look easier. They are flagged, not corrected.
+- There is no ground truth for recovery time, so the target can be checked for plausibility and stability but not for accuracy.
 - The downloaded days are storm windows only, so a seasonal climatology cannot be built from them without bias.
-- The pre-storm baseline can already be wet when storms follow each other closely, which makes recovery look faster.
 - The AWS Free plan ends in May 2027, so the project is meant to be rebuilt from code and notes.
 
 ## Roadmap
@@ -360,11 +430,12 @@ First real Athena queries on Typhoon Vamco (November 2020), a look at how soil m
 - [x] Ingest all event days before July 2026 (1,266 days done; 43 late days deliberately not run)
 - [x] Flag the rainfall-complete events and clean up the leftover test files
 - [x] Convert to Parquet (SMAP 67 months, IMERG 62 months) and query with Athena
-- [x] First Athena queries, daily soil table, and the recovery-time definition (option A, N = 3), checked by hand on Vamco
-- [ ] Run `recovery.py` for all 78 events (N = 3, then N = 2) and review the statuses
+- [x] First Athena queries, daily soil table, and the recovery-time definition, checked by hand on Vamco
+- [x] Recovery times for all 78 events (N = 3, F = 0.9, P = 4), with clustered-storm flags, saved to `processed/targets/`
+- [ ] Per-cell version: common grid, land mask for IMERG
+- [ ] Feature table (rainfall total and peak, wind, antecedent wetness, season, location, days since the previous storm)
+- [ ] Seasonal baseline check (option B), if the root-zone model is too weak
 - [ ] IBTrACS into `raw/ibtracs/` (blocked)
-- [ ] Per-cell version: common grid, land mask for IMERG, seasonal baseline check (option B)
-- [ ] Modelling and SHAP
+- [ ] Modelling (survival analysis, gradient boosting) and SHAP
 - [ ] Static dashboard
-- [ ] Infrastructure as code
-- [ ] 
+- [ ] Infrastructure as code and a repo (function code, layer build commands, driver scripts, `recovery.py`)
